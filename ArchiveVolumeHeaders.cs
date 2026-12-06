@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text;
 
 namespace ZipPeel
 {
@@ -7,6 +8,9 @@ namespace ZipPeel
 
     internal static class ArchiveVolumeHeaders
     {
+        private const int ZipEndSize = 22;
+        private const int Zip64LocatorSize = 20;
+
         internal static bool HasZipSplitMarker(string path)
         {
             using (var file = File.OpenRead(path))
@@ -16,30 +20,99 @@ namespace ZipPeel
 
         internal static int? ZipLastDisk(string path)
         {
-            const int endSize = 22;
-            const int locatorSize = 20;
             using (var file = File.OpenRead(path))
             using (var reader = new BinaryReader(file))
             {
-                int length = (int)Math.Min(file.Length, endSize + locatorSize + ushort.MaxValue);
-                file.Seek(-length, SeekOrigin.End);
-                byte[] tail = reader.ReadBytes(length);
-                for (int i = tail.Length - endSize; i >= 0; i--)
-                {
-                    if (BitConverter.ToUInt32(tail, i) != 0x06054B50 || i + endSize + BitConverter.ToUInt16(tail, i + 20) != tail.Length)
-                        continue;
+                byte[] tail = ReadZipTail(reader);
+                int end = FindZipEnd(tail);
+                if (end < 0)
+                    return null;
 
-                    int disk = BitConverter.ToUInt16(tail, i + 4);
-                    if (disk == ushort.MaxValue && i >= locatorSize && BitConverter.ToUInt32(tail, i - locatorSize) == 0x07064B50)
-                    {
-                        uint count = BitConverter.ToUInt32(tail, i - 4);
-                        if (count > 0 && count <= int.MaxValue)
-                            return (int)count - 1;
-                    }
-                    return disk;
+                int disk = BitConverter.ToUInt16(tail, end + 4);
+                if (disk == ushort.MaxValue && end >= Zip64LocatorSize &&
+                    BitConverter.ToUInt32(tail, end - Zip64LocatorSize) == 0x07064B50)
+                {
+                    uint count = BitConverter.ToUInt32(tail, end - 4);
+                    if (count > 0 && count <= int.MaxValue)
+                        return (int)count - 1;
                 }
+                return disk;
             }
-            return null;
+        }
+
+        // Consult central-directory flags without reading or decompressing the entries.
+        internal static bool? ZipRequiresPassword(Stream file)
+        {
+            using (var reader = new BinaryReader(file, Encoding.UTF8, true))
+            {
+                byte[] tail = ReadZipTail(reader);
+                int end = FindZipEnd(tail);
+                if (end < 0)
+                    return null;
+
+                ulong records = BitConverter.ToUInt16(tail, end + 10);
+                ulong size = BitConverter.ToUInt32(tail, end + 12);
+                ulong offset = BitConverter.ToUInt32(tail, end + 16);
+                long directoryLimit = file.Length - tail.Length + end;
+                int locator = end - Zip64LocatorSize;
+                if (locator >= 0 && BitConverter.ToUInt32(tail, locator) == 0x07064B50)
+                {
+                    const int zip64EndSize = 56;
+                    ulong zip64End = BitConverter.ToUInt64(tail, locator + 8);
+                    if (directoryLimit < Zip64LocatorSize + zip64EndSize ||
+                        zip64End > (ulong)(directoryLimit - Zip64LocatorSize - zip64EndSize) ||
+                        BitConverter.ToUInt32(tail, locator + 4) != 0 || BitConverter.ToUInt32(tail, locator + 16) != 1)
+                        return null;
+
+                    file.Position = (long)zip64End;
+                    byte[] record = reader.ReadBytes(zip64EndSize);
+                    if (record.Length != zip64EndSize || BitConverter.ToUInt32(record, 0) != 0x06064B50 ||
+                        BitConverter.ToUInt64(record, 16) != 0)
+                        return null;
+                    records = BitConverter.ToUInt64(record, 32);
+                    size = BitConverter.ToUInt64(record, 40);
+                    offset = BitConverter.ToUInt64(record, 48);
+                    directoryLimit = (long)zip64End;
+                }
+                else if (BitConverter.ToUInt32(tail, end + 4) != 0 || records == ushort.MaxValue ||
+                    size == uint.MaxValue || offset == uint.MaxValue)
+                    return null;
+
+                var header = new byte[46];
+                if (offset > (ulong)directoryLimit || size > (ulong)directoryLimit - offset || records > size / (ulong)header.Length)
+                    return null;
+
+                file.Position = (long)offset;
+                long directoryEnd = file.Position + (long)size;
+                for (ulong i = 0; i < records; i++)
+                {
+                    if (directoryEnd - file.Position < header.Length || reader.Read(header, 0, header.Length) != header.Length ||
+                        BitConverter.ToUInt32(header, 0) != 0x02014B50)
+                        return null;
+                    if ((BitConverter.ToUInt16(header, 8) & 1) != 0)
+                        return true;
+                    file.Seek(BitConverter.ToUInt16(header, 28) + BitConverter.ToUInt16(header, 30) +
+                        BitConverter.ToUInt16(header, 32), SeekOrigin.Current);
+                }
+                return file.Position <= directoryEnd ? (bool?)false : null;
+            }
+        }
+
+        private static byte[] ReadZipTail(BinaryReader reader)
+        {
+            var file = reader.BaseStream;
+            int length = (int)Math.Min(file.Length, ZipEndSize + Zip64LocatorSize + ushort.MaxValue);
+            file.Seek(-length, SeekOrigin.End);
+            return reader.ReadBytes(length);
+        }
+
+        private static int FindZipEnd(byte[] tail)
+        {
+            for (int i = tail.Length - ZipEndSize; i >= 0; i--)
+                if (BitConverter.ToUInt32(tail, i) == 0x06054B50 &&
+                    i + ZipEndSize + BitConverter.ToUInt16(tail, i + 20) == tail.Length)
+                    return i;
+            return -1;
         }
 
         internal static decimal? SevenZipArchiveSize(string path)
@@ -62,10 +135,7 @@ namespace ZipPeel
             {
                 try
                 {
-                    if (reader.ReadUInt32() != 0x21726152 || reader.ReadUInt16() != 0x071A)
-                        return RarVolumeKind.Other;
-
-                    byte version = reader.ReadByte();
+                    int version = ReadRarVersion(reader);
                     if (version == 0)
                     {
                         reader.ReadUInt16(); // Header CRC.
@@ -74,7 +144,7 @@ namespace ZipPeel
                         return (reader.ReadUInt16() & 1) != 0 ? RarVolumeKind.Volume : RarVolumeKind.Single;
                     }
 
-                    if (version != 1 || reader.ReadByte() != 0)
+                    if (version != 1)
                         return RarVolumeKind.Other;
                     reader.ReadUInt32(); // Header CRC.
                     ReadVInt(reader); // Header size.
@@ -94,6 +164,154 @@ namespace ZipPeel
                 catch (EndOfStreamException) { return RarVolumeKind.Other; }
                 catch (InvalidDataException) { return RarVolumeKind.Other; }
             }
+        }
+
+        internal static long? GetRarUncompressedSize(ArchiveInput input, Stream firstVolume)
+        {
+            try
+            {
+                long? total = ReadRarUncompressedSize(firstVolume);
+                if (!total.HasValue || !input.IsSplit)
+                    return total;
+
+                foreach (string path in input.Volumes)
+                {
+                    if (string.Equals(path, input.Entry, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    using (var volume = File.OpenRead(path))
+                        total = checked(total + ReadRarUncompressedSize(volume));
+                    if (!total.HasValue)
+                        return null;
+                }
+                return total;
+            }
+            catch (IOException) { return null; }
+            catch (InvalidDataException) { return null; }
+            catch (OverflowException) { return null; }
+            catch (UnauthorizedAccessException) { return null; }
+        }
+
+        private static int ReadRarVersion(BinaryReader reader)
+        {
+            if (reader.ReadUInt32() != 0x21726152 || reader.ReadUInt16() != 0x071A)
+                return -1;
+            int version = reader.ReadByte();
+            return version == 0 || (version == 1 && reader.ReadByte() == 0) ? version : -1;
+        }
+
+        private static long? ReadRarUncompressedSize(Stream file)
+        {
+            file.Position = 0;
+            using (var reader = new BinaryReader(file, Encoding.UTF8, true))
+            {
+                switch (ReadRarVersion(reader))
+                {
+                    case 0: return ReadRar4Sizes(reader);
+                    case 1: return ReadRar5Sizes(reader);
+                    default: return null;
+                }
+            }
+        }
+
+        private static long? ReadRar4Sizes(BinaryReader reader)
+        {
+            const byte Main = 0x73, File = 0x74, Service = 0x7A, End = 0x7B;
+            const int EncryptedHeaders = 0x80, Large = 0x100, HasData = 0x8000, SplitAfter = 0x02, Directory = 0xE0;
+            Stream stream = reader.BaseStream;
+            long total = 0;
+            bool hasMain = false;
+            while (stream.Position < stream.Length)
+            {
+                long start = stream.Position;
+                reader.ReadUInt16(); // Header CRC.
+                byte type = reader.ReadByte();
+                ushort flags = reader.ReadUInt16();
+                ushort size = reader.ReadUInt16();
+                if (size < 7 || size > stream.Length - start)
+                    return null;
+                if (!hasMain && (type != Main || size < 13 || (flags & EncryptedHeaders) != 0))
+                    return null;
+                hasMain = true;
+                if (type == End)
+                    return total;
+
+                ulong packedSize = 0;
+                if (type == File || type == Service)
+                {
+                    bool large = (flags & Large) != 0;
+                    if (size < (large ? 40 : 32))
+                        return null;
+                    packedSize = reader.ReadUInt32();
+                    ulong unpackedSize = reader.ReadUInt32();
+                    if (large)
+                    {
+                        stream.Position = start + 32;
+                        packedSize |= (ulong)reader.ReadUInt32() << 32;
+                        unpackedSize |= (ulong)reader.ReadUInt32() << 32;
+                    }
+                    // Count a split member only once, from its final volume.
+                    if (type == File && (flags & Directory) != Directory && (flags & SplitAfter) == 0)
+                    {
+                        if (!large && unpackedSize == uint.MaxValue)
+                            return null;
+                        total = checked(total + (long)unpackedSize);
+                    }
+                }
+                else if ((flags & HasData) != 0 || type == 0x77 || type == 0x78)
+                {
+                    if (size < 11)
+                        return null;
+                    packedSize = reader.ReadUInt32();
+                }
+
+                long data = start + size;
+                if (packedSize > (ulong)(stream.Length - data))
+                    return null;
+                stream.Position = data + (long)packedSize;
+            }
+            return hasMain ? (long?)total : null;
+        }
+
+        private static long? ReadRar5Sizes(BinaryReader reader)
+        {
+            const ulong Main = 1, File = 2, End = 5;
+            const ulong HasExtra = 1, HasData = 2, SplitAfter = 0x10, Directory = 1, UnknownSize = 8;
+            Stream stream = reader.BaseStream;
+            long total = 0;
+            bool hasMain = false;
+            while (stream.Position < stream.Length)
+            {
+                reader.ReadUInt32(); // Header CRC.
+                ulong size = ReadVInt(reader);
+                if (size < 2 || size > (ulong)(stream.Length - stream.Position))
+                    return null;
+                long data = stream.Position + (long)size;
+                ulong type = ReadVInt(reader);
+                if (!hasMain && type != Main)
+                    return null; // Encrypted headers cannot be read directly.
+                hasMain = true;
+                ulong flags = ReadVInt(reader);
+                ulong extra = (flags & HasExtra) != 0 ? ReadVInt(reader) : 0;
+                ulong packedSize = (flags & HasData) != 0 ? ReadVInt(reader) : 0;
+                if (type == File && (flags & SplitAfter) == 0)
+                {
+                    ulong fileFlags = ReadVInt(reader);
+                    ulong unpackedSize = ReadVInt(reader);
+                    if ((fileFlags & Directory) == 0)
+                    {
+                        if ((fileFlags & UnknownSize) != 0)
+                            return null;
+                        total = checked(total + (long)unpackedSize);
+                    }
+                }
+                if (stream.Position > data || extra > (ulong)(data - stream.Position) ||
+                    packedSize > (ulong)(stream.Length - data))
+                    return null;
+                if (type == End)
+                    return total;
+                stream.Position = data + (long)packedSize;
+            }
+            return null;
         }
 
         private static ulong ReadVInt(BinaryReader reader)

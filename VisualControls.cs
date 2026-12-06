@@ -75,6 +75,8 @@ namespace ZipPeel
 
     internal sealed class InputSurface : Panel
     {
+        private static readonly Color Outline = Color.FromArgb(213, 224, 225);
+        private static readonly Color FocusOutline = Color.FromArgb(102, 151, 145);
         private readonly TextBox entry;
 
         internal InputSurface(TextBox entry)
@@ -85,22 +87,45 @@ namespace ZipPeel
             ResizeRedraw = true;
             Dock = DockStyle.Fill;
             Margin = Padding.Empty;
-            Padding = new Padding(12, 8, 12, 7);
+            Padding = new Padding(12, 2, 12, 2);
             Cursor = Cursors.IBeam;
             entry.BackColor = Palette.Field;
             entry.BorderStyle = BorderStyle.None;
-            entry.Enter += (sender, e) => Invalidate();
-            entry.Leave += (sender, e) => Invalidate();
+            entry.AutoSize = false;
+            entry.GotFocus += (sender, e) => Invalidate();
+            entry.LostFocus += (sender, e) => Invalidate();
             Click += (sender, e) => entry.Focus();
             Controls.Add(entry);
+        }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            if (entry == null || entry.Parent != this)
+                return;
+
+            Rectangle area = DisplayRectangle;
+            // A borderless edit can draw below WinForms' preferred single-line height.
+            int extraHeight = (int)Math.Ceiling(4 * DeviceDpi / 96.0);
+            int height = Math.Min(area.Height, entry.PreferredHeight + extraHeight);
+            int top = area.Top + (area.Height - height) / 2;
+            entry.SetBounds(area.Left, top, area.Width, height);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            Palette.Surface(e.Graphics, new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), 8 * DeviceDpi / 96f,
-                Palette.Field, entry.Focused ? Palette.Accent : Palette.Line);
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            float radius = 8 * DeviceDpi / 96f;
+            int thickness = Math.Max(1, (int)Math.Round(DeviceDpi / 96f));
+            Rectangle inside = Rectangle.Inflate(ClientRectangle, -thickness, -thickness);
+            using (var outline = Palette.Rounded(ClientRectangle, radius))
+            using (var border = new SolidBrush(entry.Focused ? FocusOutline : Outline))
+                e.Graphics.FillPath(border, outline);
+            using (var face = Palette.Rounded(inside, radius - thickness))
+            using (var background = new SolidBrush(entry.BackColor))
+                e.Graphics.FillPath(background, face);
         }
     }
 
@@ -163,7 +188,7 @@ namespace ZipPeel
             Color fill = primary ? (hovered ? Palette.AccentHover : Palette.Accent) : (hovered ? Palette.Wash : Color.White);
             Color border = primary ? Color.Empty : Palette.Line;
             Palette.Surface(e.Graphics, new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), 8 * DeviceDpi / 96f, fill, border);
-            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, primary ? Color.White : Palette.Ink,
+            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, primary ? Color.White : ForeColor,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             if (Focused && ShowFocusCues)
                 ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(ClientRectangle, -4, -4), primary ? Color.White : Palette.Accent, fill);
@@ -243,7 +268,7 @@ namespace ZipPeel
             var flags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
             TextRenderer.DrawText(e.Graphics, AccessibleName, heading,
                 new Rectangle(textX, Height / 2 - (int)(26 * scale), textWidth, (int)(28 * scale)), Enabled ? Palette.Ink : Palette.Muted, flags);
-            TextRenderer.DrawText(e.Graphics, "点击选择文件，或拖到这里", Font,
+            TextRenderer.DrawText(e.Graphics, "点击选择文件，或拖到这里  ·  ZIP / RAR / 7z", Font,
                 new Rectangle(textX, Height / 2 + (int)(3 * scale), textWidth, (int)(23 * scale)), Palette.Muted, flags);
             float arrow = Width - 38 * scale;
             float mid = Height / 2f;
@@ -312,22 +337,34 @@ namespace ZipPeel
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
+            int inset = (int)Math.Round(DeviceDpi / 96f);
+            int height = Height - 2 * inset;
+            if (Width == 0 || height <= 0)
+                return;
+
+            var bounds = new RectangleF(0, inset, Width, height);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (var bar = Palette.Rounded(ClientRectangle, Height / 2f))
-            using (var track = new SolidBrush(Palette.Track))
-            using (var fill = new SolidBrush(fillColor))
-            {
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.Half;
+            using (var bar = Palette.Rounded(bounds, height / 2f))
+            using (var track = new SolidBrush(percent == 100 ? fillColor : Palette.Track))
                 e.Graphics.FillPath(track, bar);
-                if (percent.HasValue && percent.Value == 0)
-                    return;
-                float width = percent.HasValue ? Width * percent.Value / 100f : Width * 0.24f;
-                float start = percent.HasValue ? 0 : (Width + width) * frame / 54f - width;
-                var state = e.Graphics.Save();
-                e.Graphics.SetClip(bar);
-                using (var segment = Palette.Rounded(new RectangleF(start, 0, width, Height), Height / 2f))
-                    e.Graphics.FillPath(fill, segment);
-                e.Graphics.Restore(state);
-            }
+
+            if (percent == 0 || percent == 100)
+                return;
+
+            float length = percent.HasValue ? Width * percent.Value / 100f : Width * 0.24f;
+            float start = percent.HasValue ? 0 : (Width + length) * frame / 54f - length;
+            float end = Math.Min(Width, start + length);
+            start = Math.Max(0, start);
+            float width = end - start;
+            if (width <= 0)
+                return;
+
+            float segmentHeight = Math.Min(height, width);
+            var segment = new RectangleF(start, inset + (height - segmentHeight) / 2f, width, segmentHeight);
+            using (var shape = Palette.Rounded(segment, segmentHeight / 2f))
+            using (var fill = new SolidBrush(fillColor))
+                e.Graphics.FillPath(fill, shape);
         }
 
         protected override void Dispose(bool disposing)

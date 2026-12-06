@@ -88,7 +88,7 @@ namespace ZipPeel
                             StdInput = new IntPtr(-1), StdOutput = new IntPtr(-1), StdError = new IntPtr(-1)
                         }
                     };
-                    var command = new StringBuilder(Bandizip.QuoteArgument(executable) + " " + arguments);
+                    var command = new StringBuilder(ArchiveExtractor.QuoteArgument(executable) + " " + arguments);
                     ProcessInfo process;
                     Check(CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, false, ExtendedStartupInfo,
                         IntPtr.Zero, workdir, ref startup, out process));

@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -14,6 +16,8 @@ namespace ZipPeel
         private readonly Font headingFont = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold);
         private readonly Font sectionFont = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold);
         private readonly DropArea drop;
+        private readonly ArchiveTools archiveTools;
+        private readonly ToolPicker toolPicker;
         private readonly TextBox password;
         private readonly Control passwordField;
         private readonly Label phase;
@@ -23,7 +27,11 @@ namespace ZipPeel
         private readonly RowStyle statusRow;
         private readonly TextBox detail;
         private readonly LayerHistory history;
-        private readonly TextBox result;
+        private readonly Label result;
+        private readonly Button copyResult;
+        private readonly Button deleteSource;
+        private SourceArchiveFile[] sourceFiles;
+        private string lastSuccessfulPassword;
         private bool busy;
 
         internal MainForm()
@@ -45,13 +53,20 @@ namespace ZipPeel
 
             var title = Caption("ZipPeel");
             title.Font = titleFont;
-            var formats = Caption("ZIP  ·  RAR  ·  7z");
-            formats.ForeColor = Palette.Muted;
-            formats.TextAlign = ContentAlignment.MiddleRight;
-            var masthead = Line(Palette.Canvas, 0, 132);
+            archiveTools = ArchiveTools.Discover();
+            toolPicker = new ToolPicker(archiveTools.Choices()) { Dock = DockStyle.Fill, Margin = new Padding(0, 5, 0, 5) };
+            var toolLabel = Caption("解压工具");
+            toolLabel.AutoSize = true;
+            toolLabel.Dock = DockStyle.None;
+            toolLabel.Anchor = AnchorStyles.Right;
+            toolLabel.ForeColor = Palette.Muted;
+            toolLabel.TextAlign = ContentAlignment.MiddleRight;
+            toolLabel.Margin = new Padding(0, 0, 12, 0);
+            var masthead = Line(Palette.Canvas, 0, -1, 156);
             masthead.Margin = new Padding(0, 0, 0, 6);
             masthead.Controls.Add(title, 0, 0);
-            masthead.Controls.Add(formats, 1, 0);
+            masthead.Controls.Add(toolLabel, 1, 0);
+            masthead.Controls.Add(toolPicker, 2, 0);
             layout.Controls.Add(masthead, 0, 0);
 
             drop = new DropArea { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 14) };
@@ -92,7 +107,7 @@ namespace ZipPeel
                 AccessibleName = "处理详情", Margin = new Padding(0, 5, 0, 0)
             };
             history = new LayerHistory { Dock = DockStyle.Fill, Margin = Padding.Empty };
-            var workspace = Rows(31, 13, 30, 1, 36, -1);
+            var workspace = Rows(31, 15, 30, 1, 36, -1);
             statusRow = workspace.RowStyles[2];
             workspace.Controls.Add(heading, 0, 0);
             workspace.Controls.Add(progress, 0, 1);
@@ -104,13 +119,29 @@ namespace ZipPeel
             card.Controls.Add(workspace);
             layout.Controls.Add(card, 0, 3);
 
-            result = Input("结果路径");
-            result.ReadOnly = true;
+            result = Caption(string.Empty);
+            result.AutoEllipsis = true;
+            copyResult = new DialogButton(false)
+            {
+                Text = "复制", AccessibleName = "复制结果路径", Visible = false, Dock = DockStyle.Fill,
+                Margin = new Padding(12, 3, 0, 3)
+            };
+            copyResult.Click += OnCopyResult;
+            deleteSource = new DialogButton(false)
+            {
+                Text = "删除源文件", ForeColor = Palette.Red, Visible = false, Dock = DockStyle.Fill,
+                AutoSize = true, MinimumSize = new Size(100, 0), Margin = new Padding(8, 3, 0, 3)
+            };
+            deleteSource.Click += OnDeleteSource;
+            var resultRow = Line(Palette.Canvas, 0, 86, -1);
+            resultRow.Controls.Add(result, 0, 0);
+            resultRow.Controls.Add(copyResult, 1, 0);
+            resultRow.Controls.Add(deleteSource, 2, 0);
             var destination = Rows(23, -1);
             destination.BackColor = Palette.Canvas;
             destination.Margin = new Padding(0, 14, 0, 2);
             destination.Controls.Add(Heading("结果路径"), 0, 0);
-            destination.Controls.Add(new InputSurface(result), 0, 1);
+            destination.Controls.Add(resultRow, 0, 1);
             layout.Controls.Add(destination, 0, 4);
             Controls.Add(layout);
             FormClosing += (sender, e) => { if (busy) e.Cancel = true; };
@@ -155,7 +186,7 @@ namespace ZipPeel
         {
             return new TextBox
             {
-                Dock = DockStyle.Top, Margin = Padding.Empty, AccessibleName = accessibleName,
+                Margin = Padding.Empty, AccessibleName = accessibleName,
                 BackColor = Palette.Field, ForeColor = Palette.Ink
             };
         }
@@ -222,15 +253,19 @@ namespace ZipPeel
             busy = true;
             drop.Enabled = false;
             passwordField.Enabled = false;
-            string initialPassword = password.Text;
-            password.Clear();
+            toolPicker.Enabled = false;
+            sourceFiles = null;
+            deleteSource.Visible = false;
+            ExtractionTool selected = toolPicker.Selection;
+            string reusablePassword = lastSuccessfulPassword;
+            string initialPassword = password.Text.Length == 0 ? reusablePassword : password.Text;
             history.Clear();
             try
             {
-                string folder = await Task.Run(() => Peeler.Run(path, initialPassword,
+                string folder = await Task.Run(() => Peeler.Run(path, initialPassword, ref reusablePassword,
                     update => Invoke(new Action(() => ShowUpdate(update))),
                     (bytes, total) => Invoke(new Action(() => ShowProgress(bytes, total))),
-                    (layer, archive) => (string)Invoke(new Func<string>(() => AskPassword(layer, archive)))));
+                    (layer, archive, ambiguous) => (string)Invoke(new Func<string>(() => AskPassword(layer, archive, ambiguous))), archiveTools, selected));
                 if (folder != null)
                 {
                     try
@@ -249,7 +284,9 @@ namespace ZipPeel
             }
             finally
             {
+                lastSuccessfulPassword = reusablePassword;
                 passwordField.Enabled = true;
+                toolPicker.Enabled = true;
                 busy = false;
                 drop.Enabled = true;
             }
@@ -264,7 +301,6 @@ namespace ZipPeel
             switch (update.Stage)
             {
                 case PeelStage.Recognizing: status = "正在识别"; color = Palette.Accent; percent = null; break;
-                case PeelStage.Unsupported: status = "无需解压"; color = Palette.Muted; break;
                 case PeelStage.AwaitingPassword: status = "等待密码"; color = Palette.Amber; break;
                 case PeelStage.Cancelled: status = "已取消"; color = Palette.Amber; break;
                 case PeelStage.Extracting: status = "正在解压"; color = Palette.Accent; percent = null; break;
@@ -274,6 +310,11 @@ namespace ZipPeel
             }
 
             bool jobFinished = update.Stage == PeelStage.Finished;
+            if (jobFinished)
+            {
+                sourceFiles = update.SourceFiles;
+                deleteSource.Visible = sourceFiles != null && sourceFiles.Length > 0;
+            }
             phase.Text = update.Layer == 0 || jobFinished ? status : "第 " + update.Layer + " 层 · " + status;
             phase.ForeColor = color;
             phaseDot.ForeColor = color;
@@ -283,10 +324,69 @@ namespace ZipPeel
             bool failed = update.Stage == PeelStage.Failed;
             statusRow.Height = (failed ? 62 : 30) * DeviceDpi / 96f;
             detail.ScrollBars = failed ? ScrollBars.Vertical : ScrollBars.None;
-            detail.Text = update.Stage == PeelStage.Unsupported ? "所选文件不是可剥离的 ZIP、RAR 或 7z 压缩包。" : update.Detail ?? name;
-            result.Text = update.ResultPath ?? string.Empty;
+            detail.Text = update.Detail ?? name;
+            string path = update.ResultPath ?? string.Empty;
+            if (result.Text != path)
+            {
+                result.Text = path;
+                copyResult.Text = "复制";
+                copyResult.Visible = path.Length > 0;
+            }
             if (update.Layer > 0 && !jobFinished)
                 history.Record(update, name, status, color);
+        }
+
+        private void OnCopyResult(object sender, EventArgs e)
+        {
+            if (result.Text.Length == 0)
+                return;
+
+            try
+            {
+                Clipboard.SetDataObject(result.Text, true, 3, 60);
+                copyResult.Text = "已复制";
+            }
+            catch (ExternalException)
+            {
+                copyResult.Text = "重试复制";
+            }
+        }
+
+        private void OnDeleteSource(object sender, EventArgs e)
+        {
+            if (busy || sourceFiles == null || sourceFiles.Length == 0)
+                return;
+
+            string newline = Environment.NewLine;
+            string summary = sourceFiles[0].Path;
+            if (sourceFiles.Length > 1)
+            {
+                var names = sourceFiles.Select(source => Path.GetFileName(source.Path)).OrderBy(name => name, StringComparer.OrdinalIgnoreCase);
+                summary = Path.GetDirectoryName(sourceFiles[0].Path) + newline + string.Join(newline, names.Take(5));
+                if (sourceFiles.Length > 5)
+                    summary += newline + "…";
+                summary += newline + "共 " + sourceFiles.Length + " 卷";
+            }
+            if (MessageBox.Show(this, "将以下源文件移到回收站？" + newline + newline + summary, "删除源文件",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.OK)
+                return;
+
+            busy = true;
+            try
+            {
+                RecycleBin.Move(sourceFiles, Handle);
+                detail.Text = "已删除源文件。";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "未能删除源文件", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                sourceFiles = sourceFiles.Where(source => File.Exists(source.Path)).ToArray();
+                deleteSource.Visible = sourceFiles.Length > 0;
+                busy = false;
+            }
         }
 
         private void ShowProgress(ulong written, long? total)
@@ -303,25 +403,25 @@ namespace ZipPeel
             }
         }
 
-        private string AskPassword(int layer, string archive)
+        private string AskPassword(int layer, string archive, bool ambiguous)
         {
             TextBox entry;
-            using (var dialog = CreatePasswordDialog(layer, archive, out entry))
+            using (var dialog = CreatePasswordDialog(layer, archive, ambiguous, out entry))
                 return dialog.ShowDialog(this) == DialogResult.OK ? entry.Text : null;
         }
 
-        private Form CreatePasswordDialog(int layer, string archive, out TextBox entry)
+        private Form CreatePasswordDialog(int layer, string archive, bool ambiguous, out TextBox entry)
         {
             var dialog = new Form
             {
                 Text = "ZipPeel", Icon = windowIcon, Font = Font, AutoScaleDimensions = new SizeF(96, 96), AutoScaleMode = AutoScaleMode.Dpi,
                 BackColor = Color.White, ForeColor = Palette.Ink, FormBorderStyle = FormBorderStyle.FixedDialog,
                 StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false,
-                ShowInTaskbar = false, ClientSize = new Size(446, 213)
+                ShowInTaskbar = false, ClientSize = new Size(446, ambiguous ? 257 : 213)
             };
-            var content = Rows(34, 33, 53, -1);
+            var content = Rows(34, 33, ambiguous ? 44 : 0, 53, -1);
             content.Padding = new Padding(22, 15, 22, 20);
-            var title = Caption("输入解压密码");
+            var title = Caption(ambiguous ? "重试解压密码" : "输入解压密码");
             title.Font = headingFont;
             var info = Caption("第 " + layer + " 层 · " + Path.GetFileName(archive));
             info.AutoEllipsis = true;
@@ -337,8 +437,14 @@ namespace ZipPeel
             actions.Controls.Add(confirm, 2, 0);
             content.Controls.Add(title, 0, 0);
             content.Controls.Add(info, 0, 1);
-            content.Controls.Add(field, 0, 2);
-            content.Controls.Add(actions, 0, 3);
+            if (ambiguous)
+            {
+                var hint = Caption("Bandizip 无法打开加密包（0xA0000003）。" + Environment.NewLine + "原因可能是密码不对或包损坏。");
+                hint.ForeColor = Palette.Muted;
+                content.Controls.Add(hint, 0, 2);
+            }
+            content.Controls.Add(field, 0, 3);
+            content.Controls.Add(actions, 0, 4);
             dialog.Controls.Add(content);
             dialog.AcceptButton = confirm;
             dialog.CancelButton = cancel;

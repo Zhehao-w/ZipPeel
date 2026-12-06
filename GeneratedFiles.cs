@@ -90,10 +90,7 @@ namespace ZipPeel
 
                 using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
-                    FileInformation information;
-                    if (!GetFileInformationByHandle(file.SafeFileHandle, out information))
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
-                    if (information.LinkCount != 1)
+                    if (FileInformation.Read(file.SafeFileHandle).LinkCount != 1)
                         throw;
 
                     // Clearing read-only changes the file's attributes for every hard link.
@@ -109,12 +106,21 @@ namespace ZipPeel
             }
         }
 
-        [StructLayout(LayoutKind.Sequential)]
-        private struct FileInformation
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FileInformation
+    {
+        internal uint Attributes;
+        internal FileTime Created, Accessed, Written;
+        internal uint Volume, SizeHigh, SizeLow, LinkCount, IndexHigh, IndexLow;
+
+        internal static FileInformation Read(SafeFileHandle file)
         {
-            internal uint Attributes;
-            internal FileTime Created, Accessed, Written;
-            internal uint Volume, SizeHigh, SizeLow, LinkCount, IndexHigh, IndexLow;
+            FileInformation information;
+            if (!GetFileInformationByHandle(file, out information))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            return information;
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]

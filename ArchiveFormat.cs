@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
@@ -8,7 +9,7 @@ namespace ZipPeel
 {
     internal static class ArchiveFormat
     {
-        internal static string GetExtension(string path)
+        internal static string GetExtension(string path, bool includeZipContainers = false)
         {
             using (var file = File.OpenRead(path))
             {
@@ -28,14 +29,18 @@ namespace ZipPeel
                      (header[2] == 7 && header[3] == 8));
                 if (!zip)
                     return null;
+                if (includeZipContainers)
+                    return ".zip";
 
                 file.Position = 0;
                 return IsDocumentOrApp(file, Path.GetExtension(path)) ? null : ".zip";
             }
         }
 
-        internal static long? GetZipUncompressedSize(Stream file)
+        internal static long? GetZipUncompressedSize(Stream file, bool forWindowsZip)
         {
+            if (forWindowsZip)
+                return GetWindowsZipUncompressedSize(file);
             try
             {
                 using (var zip = new ZipArchive(file, ZipArchiveMode.Read, true))
@@ -44,6 +49,28 @@ namespace ZipPeel
             catch (InvalidDataException) { return null; }
             catch (IOException) { return null; }
             catch (OverflowException) { return null; }
+        }
+
+        private static long GetWindowsZipUncompressedSize(Stream file)
+        {
+            // Windows tar's keep-existing mode can skip duplicate members and still exit successfully.
+            using (var zip = new ZipArchive(file, ZipArchiveMode.Read, true))
+            {
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                long size = 0;
+                foreach (var entry in zip.Entries)
+                {
+                    string name = entry.FullName.Replace('\\', '/');
+                    if (name.EndsWith("/", StringComparison.Ordinal))
+                        continue;
+                    var segments = name.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                    string path = string.Join("/", segments.Where(segment => segment != ".").Select(segment => segment.TrimEnd(' ', '.')));
+                    if (!names.Add(path))
+                        throw new InvalidDataException("ZIP 中有重名文件。请改用 Bandizip 或 7-Zip 解压。");
+                    size = checked(size + entry.Length);
+                }
+                return size;
+            }
         }
 
         private static bool IsDocumentOrApp(Stream file, string extension)

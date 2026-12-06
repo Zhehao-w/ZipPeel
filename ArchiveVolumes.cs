@@ -14,24 +14,41 @@ namespace ZipPeel
         internal readonly string OutputStem;
         internal readonly ISet<string> Volumes;
         internal readonly string Issue;
+        private readonly string correctedEntry;
         internal bool IsSplit { get { return Volumes != null; } }
 
-        internal ArchiveInput(string entry, string format, string stem = null, ISet<string> volumes = null, string issue = null)
+        internal ArchiveInput(string entry, string format, string stem = null, ISet<string> volumes = null, string issue = null,
+            string correctedEntry = null)
         {
             Entry = entry;
             Format = format;
             OutputStem = stem;
             Volumes = volumes;
             Issue = issue;
+            this.correctedEntry = correctedEntry;
         }
 
-        internal static ArchiveInput Identify(string path, bool inferMissingFromName = true)
+        internal ArchiveInput RestoreFirstVolumeName()
         {
-            var split = ArchiveVolumes.Identify(path, inferMissingFromName);
+            if (correctedEntry == null)
+                return this;
+
+            if (File.Exists(correctedEntry) || Directory.Exists(correctedEntry))
+                throw new IOException("首卷名称已被占用。" + correctedEntry);
+            File.Move(Entry, correctedEntry);
+            var renamed = new HashSet<string>(Volumes, StringComparer.OrdinalIgnoreCase);
+            renamed.Remove(Entry);
+            renamed.Add(correctedEntry);
+            return new ArchiveInput(correctedEntry, Format, OutputStem, renamed);
+        }
+
+        internal static ArchiveInput Identify(string path, bool inferMissingFromName = true, bool includeZipContainers = false)
+        {
+            var split = ArchiveVolumes.Identify(path, inferMissingFromName, includeZipContainers);
             if (split != null)
                 return split;
 
-            string format = ArchiveFormat.GetExtension(path);
+            string format = ArchiveFormat.GetExtension(path, includeZipContainers);
             if (format == null)
                 return null;
             if (format == ".zip" && ArchiveVolumeHeaders.HasZipSplitMarker(path))
@@ -42,18 +59,25 @@ namespace ZipPeel
 
     internal static class ArchiveVolumes
     {
-        private static readonly Regex NumericSuffix = new Regex(@"^(?<stem>.+)\.(?<number>[0-9]{3,9})$", RegexOptions.CultureInvariant);
+        private static readonly Regex NumericSuffix = new Regex(
+            @"^(?<stem>.+\.7z)\.(?<number>0{2,8}1)(?<added>\..+)$|^(?<stem>.+)\.(?<number>[0-9]{3,9})$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex ZipSuffix = new Regex(@"^(?<stem>.+)\.z(?<number>[0-9]{2,9})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex RarSuffix = new Regex(@"^(?<stem>.+)\.part(?<number>[0-9]{1,9})\.rar$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex OldRarSuffix = new Regex(@"^(?<stem>.+)\.(?<letter>[r-z])(?<number>[0-9]{2})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly StringComparer PathComparer = StringComparer.OrdinalIgnoreCase;
 
-        internal static ArchiveInput Identify(string path, bool inferMissingFromName)
+        internal static bool HasAddedFirstVolumeSuffix(string name)
+        {
+            return NumericSuffix.Match(name).Groups["added"].Success;
+        }
+
+        internal static ArchiveInput Identify(string path, bool inferMissingFromName, bool includeZipContainers = false)
         {
             string name = Path.GetFileName(path);
             var numbered = NumericSuffix.Match(name);
             if (numbered.Success && Number(numbered) > 0)
-                return IdentifyNumbered(path, numbered, inferMissingFromName);
+                return IdentifyNumbered(path, numbered, inferMissingFromName, includeZipContainers);
 
             string extension = Path.GetExtension(name);
             var zipPart = ZipSuffix.Match(name);
@@ -67,11 +91,11 @@ namespace ZipPeel
             }
 
             if (zipPart.Success || PathComparer.Equals(extension, ".zip"))
-                return IdentifyZip(path, zipPart, inferMissingFromName);
+                return IdentifyZip(path, zipPart, inferMissingFromName, includeZipContainers);
             return null;
         }
 
-        private static ArchiveInput IdentifyZip(string path, Match selected, bool inferMissingFromName)
+        private static ArchiveInput IdentifyZip(string path, Match selected, bool inferMissingFromName, bool includeZipContainers)
         {
             string parent = Path.GetDirectoryName(path);
             string stem = selected.Success ? selected.Groups["stem"].Value : Path.GetFileNameWithoutExtension(path);
@@ -81,7 +105,7 @@ namespace ZipPeel
             string first = Path.Combine(parent, stem + ".z01");
             bool marked = !lastDisk.HasValue && File.Exists(first) && ArchiveVolumeHeaders.HasZipSplitMarker(first);
             bool appearsToBeAnOrphan = inferMissingFromName && selected.Success && !hasEntry && Number(selected) > 1 &&
-                ArchiveFormat.GetExtension(path) == null;
+                ArchiveFormat.GetExtension(path, includeZipContainers) == null;
             if (lastDisk.GetValueOrDefault() == 0 && !marked && !appearsToBeAnOrphan)
                 return null;
 
@@ -97,27 +121,33 @@ namespace ZipPeel
             return new ArchiveInput(entry, ".zip", stem, members, issue);
         }
 
-        private static ArchiveInput IdentifyNumbered(string path, Match selected, bool inferMissingFromName)
+        private static ArchiveInput IdentifyNumbered(string path, Match selected, bool inferMissingFromName, bool includeZipContainers)
         {
+            if (selected.Groups["added"].Success && ArchiveFormat.GetExtension(path) != ".7z")
+                return null;
+
             string parent = Path.GetDirectoryName(path);
             string baseName = selected.Groups["stem"].Value;
             string extension = Path.GetExtension(baseName).ToLowerInvariant();
-            var parts = Collect(parent, baseName, NumericSuffix, match => Number(match), (file, index) => index > 0);
+            var parts = Collect(parent, baseName, NumericSuffix, match => Number(match), (file, index) => index > 0 &&
+                (index != 1 || !HasAddedFirstVolumeSuffix(Path.GetFileName(file)) || ArchiveFormat.GetExtension(file) == ".7z"));
             string first;
             if (!parts.TryGetValue(1, out first))
             {
-                if (!inferMissingFromName || (extension != ".zip" && extension != ".7z") || ArchiveFormat.GetExtension(path) != null)
+                if (!inferMissingFromName || (extension != ".zip" && extension != ".7z") ||
+                    ArchiveFormat.GetExtension(path, includeZipContainers) != null)
                     return null;
                 string expected = baseName + "." + Digits(1, selected.Groups["number"].Length);
                 return new ArchiveInput(Path.Combine(parent, expected), extension, Path.GetFileNameWithoutExtension(baseName),
                     new HashSet<string>(parts.Values, PathComparer), Missing(expected));
             }
 
-            string format = ArchiveFormat.GetExtension(first);
+            string format = ArchiveFormat.GetExtension(first, includeZipContainers);
             if (format != ".zip" && format != ".7z")
                 return null;
 
             decimal? requiredSize = format == ".7z" ? ArchiveVolumeHeaders.SevenZipArchiveSize(first) : null;
+            bool completeZip = format == ".zip" && ArchiveVolumeHeaders.ZipLastDisk(first) == 0;
             decimal availableSize = 0;
             if (requiredSize.HasValue)
             {
@@ -134,18 +164,26 @@ namespace ZipPeel
                     }
                 }
             }
-            else if (format == ".zip" && ArchiveVolumeHeaders.ZipLastDisk(first) == 0)
+            else if (completeZip)
                 KeepThrough(parts, 1);
 
             var members = new HashSet<string>(parts.Values, PathComparer);
             if (!members.Contains(path))
                 return null;
-            int width = Path.GetExtension(first).Length - 1;
+            if (extension != format && parts.Count == 1 &&
+                (completeZip || requiredSize.HasValue && availableSize >= requiredSize.Value))
+                return null;
+            var firstName = NumericSuffix.Match(Path.GetFileName(first));
+            int width = firstName.Groups["number"].Length;
             string issue = MissingNumber(parts, parts.Count, number => baseName + "." + Digits(number, width));
             if (issue == null && requiredSize.HasValue && availableSize < requiredSize.Value)
                 issue = "7z 分卷数据不完整，请检查是否缺卷或卷文件被截断。";
+            Group added = firstName.Groups["added"];
+            if (issue == null && added.Success && !requiredSize.HasValue)
+                issue = "7z 首卷的文件头不完整。";
+            string corrected = added.Success ? first.Substring(0, first.Length - added.Length) : null;
             string stem = extension == format ? Path.GetFileNameWithoutExtension(baseName) : baseName;
-            return new ArchiveInput(first, format, stem, members, issue);
+            return new ArchiveInput(first, format, stem, members, issue, corrected);
         }
 
         private static void KeepThrough(SortedDictionary<int, string> parts, int last)
