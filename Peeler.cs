@@ -3,25 +3,31 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading;
 
 namespace ZipPeel
 {
     internal static class Peeler
     {
-        internal static string Run(string input, string password, ref string lastSuccessfulPassword, Action<PeelUpdate> report,
-            Action<ulong, long?> reportProgress, Func<int, string, bool, string> requestPassword, ArchiveTools tools, ExtractionTool selection)
+        internal static string Run(string input, string initialPassword, string preferredPassword, PasswordMemory passwords, Action<PeelUpdate> report,
+            Action<ulong, long?> reportProgress, Func<int, string, string, string> requestPassword, ArchiveTools tools, ExtractionTool selection,
+            CancellationToken cancellation)
         {
             string archive = Path.GetFullPath(input);
             string result = null;
             SourceArchiveFile[] sourceFiles = null;
             int layer = 1;
+            int interruptedLayer = 0;
             report(new PeelUpdate(0, archive, PeelStage.Recognizing, result));
             try
             {
+                cancellation.ThrowIfCancellationRequested();
                 ArchiveInput inputArchive = ArchiveInput.Identify(archive, includeZipContainers: true) ?? new ArchiveInput(archive, null);
 
                 while (true)
                 {
+                    cancellation.ThrowIfCancellationRequested();
+                    interruptedLayer = layer;
                     archive = inputArchive.Entry;
                     if (inputArchive.Issue != null)
                         throw new IOException(inputArchive.Issue);
@@ -33,61 +39,84 @@ namespace ZipPeel
 
                     string previousOutput = result;
                     bool passwordRequired = false;
+                    var candidates = passwords.Candidates(preferredPassword, initialPassword);
+                    string password = candidates.Dequeue();
                     using (var source = File.OpenRead(archive))
                     {
                         if (layer == 1)
                             sourceFiles = SourceArchiveFile.Capture(inputArchive.IsSplit ? (IEnumerable<string>)inputArchive.Volumes : new[] { archive });
-                        long? expectedBytes = GetExpectedBytes(inputArchive, archive, source, extractor, password);
+                        ArchiveListing listing = ReadListing(inputArchive, archive, source, extractor, password, cancellation);
                         while (true)
                         {
+                            cancellation.ThrowIfCancellationRequested();
                             result = CreateOutputDirectory(archive, inputArchive.OutputStem);
-                            report(new PeelUpdate(layer, archive, PeelStage.Extracting, result,
-                                Path.GetFileName(archive) + " · " + extractor.Name));
                             ExtractionResult extraction;
                             try
                             {
-                                if (expectedBytes.GetValueOrDefault() > 0)
-                                    reportProgress(0, expectedBytes);
-                                extraction = extractor.Extract(archive, result, password, bytes => reportProgress(bytes, expectedBytes));
+                                report(new PeelUpdate(layer, archive, PeelStage.Extracting, result,
+                                    Path.GetFileName(archive) + " · " + extractor.Name));
+                                if (listing.Size.GetValueOrDefault() > 0)
+                                    reportProgress(0, listing.Size);
+                                extraction = extractor.Extract(archive, result, password, bytes => reportProgress(bytes, listing.Size), cancellation);
+                                if (extraction.Success && !string.IsNullOrEmpty(password) &&
+                                    (passwords.IsMostRecent(password) || passwordRequired || listing.Encrypted ||
+                                    ZipHasEncryption(inputArchive, source, cancellation) ||
+                                    (inputArchive.IsSplit && extractor.CheckSplitEncryption(archive, cancellation))))
+                                {
+                                    passwords.Remember(password);
+                                    preferredPassword = password;
+                                }
+                                cancellation.ThrowIfCancellationRequested();
                             }
                             catch (Exception ex)
                             {
-                                RemoveFailedOutput(result, ex.Message);
+                                RemoveFailedOutput(result, ex is OperationCanceledException ? "已停止解压。" : ex.Message);
                                 result = previousOutput;
                                 throw;
                             }
                             if (extraction.Success)
-                            {
-                                if (!string.IsNullOrEmpty(password) && password != lastSuccessfulPassword &&
-                                    (passwordRequired || UsedPassword(inputArchive, archive, source, extractor)))
-                                    lastSuccessfulPassword = password;
                                 break;
-                            }
 
                             string reason = extraction.Describe();
                             RemoveFailedOutput(result, reason);
                             result = previousOutput;
-                            bool ambiguous = !extraction.WrongPassword;
-                            if (ambiguous)
+                            cancellation.ThrowIfCancellationRequested();
+                            string retryHint = null;
+                            if (!extraction.WrongPassword)
                             {
-                                // Bandizip also returns this error for damaged or unsupported archives.
-                                if (!extraction.AmbiguousOpenFailure || (!passwordRequired &&
-                                    (string.IsNullOrEmpty(password) || !extractor.ConfirmsPasswordRequired(archive))))
+                                if (extraction.EncryptedArchiveFailure)
+                                    retryHint = "7-Zip 无法解密压缩包。";
+                                else if (extraction.BandizipEncryptedMemberFailure &&
+                                    (passwordRequired || listing.Encrypted || ZipHasEncryption(inputArchive, source, cancellation)))
+                                    retryHint = "Bandizip 无法解密包内文件。";
+                                else if (extraction.AmbiguousOpenFailure && (passwordRequired || listing.Encrypted ||
+                                    (!string.IsNullOrEmpty(password) && extractor.ConfirmsPasswordRequired(archive, cancellation))))
+                                    retryHint = "Bandizip 无法打开加密包（0xA0000003）。";
+                                else
                                     throw new IOException(reason);
                             }
 
                             passwordRequired = true;
-                            report(new PeelUpdate(layer, archive, PeelStage.AwaitingPassword, result, ambiguous ? reason : null));
+                            cancellation.ThrowIfCancellationRequested();
                             string attemptedPassword = password;
-                            password = requestPassword(layer, archive, ambiguous);
-                            if (password == null)
+                            if (candidates.Count != 0)
                             {
-                                report(new PeelUpdate(layer, archive, PeelStage.Cancelled, result));
-                                return null;
+                                password = candidates.Dequeue();
                             }
-                            if (!expectedBytes.HasValue && inputArchive.Format == ".7z" &&
+                            else
+                            {
+                                report(new PeelUpdate(layer, archive, PeelStage.AwaitingPassword, result, retryHint == null ? null : reason));
+                                password = requestPassword(layer, archive, retryHint);
+                                cancellation.ThrowIfCancellationRequested();
+                                if (password == null)
+                                {
+                                    report(new PeelUpdate(layer, archive, PeelStage.Cancelled, result));
+                                    return null;
+                                }
+                            }
+                            if (!listing.Size.HasValue && inputArchive.Format == ".7z" &&
                                 extractor.Tool == ExtractionTool.SevenZip && password != attemptedPassword)
-                                expectedBytes = extractor.GetSevenZipUncompressedSize(archive, password, inputArchive.IsSplit);
+                                listing = extractor.ReadSevenZipListing(archive, password, inputArchive.IsSplit, cancellation);
                         }
                     }
 
@@ -95,7 +124,9 @@ namespace ZipPeel
                         GeneratedFiles.DeleteIntermediate(inputArchive, archive, previousOutput);
                     report(new PeelUpdate(layer, archive, PeelStage.Extracted, result,
                         previousOutput == null ? extractor.Name : extractor.Name + " · 已永久删除这一层的中间压缩包。"));
-                    inputArchive = FindInnerArchive(result);
+                    interruptedLayer = 0;
+                    inputArchive = FindInnerArchive(result, cancellation);
+                    cancellation.ThrowIfCancellationRequested();
                     if (inputArchive == null)
                     {
                         report(new PeelUpdate(layer, archive, PeelStage.Finished, result, sourceFiles: sourceFiles));
@@ -105,6 +136,11 @@ namespace ZipPeel
                     layer++;
                 }
             }
+            catch (OperationCanceledException)
+            {
+                report(new PeelUpdate(interruptedLayer, archive, PeelStage.Stopped, result));
+                return null;
+            }
             catch (Exception ex)
             {
                 report(new PeelUpdate(layer, archive, PeelStage.Failed, result, ex.Message));
@@ -112,24 +148,25 @@ namespace ZipPeel
             }
         }
 
-        private static long? GetExpectedBytes(ArchiveInput input, string archive, Stream source, ArchiveExtractor extractor, string password)
+        private static ArchiveListing ReadListing(ArchiveInput input, string archive, Stream source, ArchiveExtractor extractor, string password,
+            CancellationToken cancellation)
         {
             if (input.Format == ".zip" && !input.IsSplit)
-                return ArchiveFormat.GetZipUncompressedSize(source, extractor.Tool == ExtractionTool.WindowsZip);
+                return new ArchiveListing { Size = ArchiveFormat.GetZipUncompressedSize(source, extractor.Tool == ExtractionTool.WindowsZip, cancellation) };
             if (input.Format == ".rar")
-                return ArchiveVolumeHeaders.GetRarUncompressedSize(input, source);
+                return ArchiveVolumeHeaders.ReadRarListing(input, source, cancellation);
             if (input.Format == ".7z")
-                return extractor.GetSevenZipUncompressedSize(archive, password, input.IsSplit);
-            return null;
+                return extractor.ReadSevenZipListing(archive, password, input.IsSplit, cancellation);
+            return default(ArchiveListing);
         }
 
-        private static bool UsedPassword(ArchiveInput input, string archive, Stream source, ArchiveExtractor extractor)
+        private static bool ZipHasEncryption(ArchiveInput input, Stream source, CancellationToken cancellation)
         {
+            if (input.IsSplit || (input.Format != ".zip" && input.Format != null))
+                return false;
             try
             {
-                bool? encrypted = !input.IsSplit && (input.Format == ".zip" || input.Format == null)
-                    ? ArchiveVolumeHeaders.ZipRequiresPassword(source) : null;
-                return encrypted ?? extractor.ConfirmsPasswordRequired(archive);
+                return ArchiveVolumeHeaders.ZipRequiresPassword(source, cancellation) == true;
             }
             catch (IOException) { return false; }
             catch (Win32Exception) { return false; }
@@ -207,7 +244,7 @@ namespace ZipPeel
             return number == 1 ? stem : stem + " (" + number + ")";
         }
 
-        private static ArchiveInput FindInnerArchive(string result)
+        private static ArchiveInput FindInnerArchive(string result, CancellationToken cancellation)
         {
             string first = null;
             string firstArchiveCandidate = null;
@@ -218,8 +255,10 @@ namespace ZipPeel
             directories.Push(new DirectoryInfo(result));
             while (directories.Count > 0)
             {
+                cancellation.ThrowIfCancellationRequested();
                 foreach (var item in directories.Pop().EnumerateFileSystemInfos())
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     var attributes = item.Attributes;
                     if ((attributes & FileAttributes.ReparsePoint) != 0)
                         return null;
@@ -236,7 +275,7 @@ namespace ZipPeel
                     string extension = item.Extension;
                     if ((string.Equals(extension, ".txt", StringComparison.OrdinalIgnoreCase) ||
                         string.Equals(extension, ".png", StringComparison.OrdinalIgnoreCase)) &&
-                        !ArchiveVolumes.HasAddedFirstVolumeSuffix(item.Name))
+                        !ArchiveVolumes.HasAddedFirstVolumeSuffix(item.Name) && ArchiveFormat.GetExtension(item.FullName) == null)
                         continue;
 
                     archiveCandidateCount++;
@@ -266,7 +305,7 @@ namespace ZipPeel
 
     internal enum PeelStage
     {
-        Recognizing, AwaitingPassword, Cancelled, Extracting, Extracted, Finished, Failed
+        Recognizing, AwaitingPassword, Cancelled, Extracting, Extracted, Finished, Failed, Stopped, NotStarted
     }
 
     internal sealed class PeelUpdate

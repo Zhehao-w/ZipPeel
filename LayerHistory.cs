@@ -9,7 +9,7 @@ namespace ZipPeel
     {
         private readonly Panel viewport;
         private readonly TableLayoutPanel rows;
-        private readonly TableLayoutPanel header;
+        private Marker last;
         private readonly Label empty;
         private readonly Dictionary<int, HistoryRow> layers = new Dictionary<int, HistoryRow>();
         private readonly ToolTip tips = new ToolTip { AutoPopDelay = 10000 };
@@ -18,13 +18,6 @@ namespace ZipPeel
         {
             AccessibleName = "逐层解压记录";
             BackColor = Color.White;
-            var layout = new TableLayoutPanel { ColumnCount = 1, RowCount = 2, Dock = DockStyle.Fill, Margin = Padding.Empty };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-
-            header = MakeRow("层", "压缩包", "状态", Palette.Field);
-            header.ForeColor = Palette.Muted;
             viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Margin = Padding.Empty, TabStop = true };
             rows = new TableLayoutPanel
             {
@@ -39,10 +32,7 @@ namespace ZipPeel
             };
             viewport.Controls.Add(empty);
             viewport.Controls.Add(rows);
-            viewport.Layout += (sender, e) => AlignHeader();
-            layout.Controls.Add(header, 0, 0);
-            layout.Controls.Add(viewport, 0, 1);
-            Controls.Add(layout);
+            Controls.Add(viewport);
         }
 
         internal void Clear()
@@ -57,7 +47,7 @@ namespace ZipPeel
             rows.ResumeLayout();
             viewport.AutoScrollPosition = Point.Empty;
             empty.Visible = true;
-            AlignHeader();
+            last = null;
         }
 
         internal void Record(PeelUpdate update, string name, string status, Color color)
@@ -66,18 +56,25 @@ namespace ZipPeel
             if (!layers.TryGetValue(update.Layer, out row))
             {
                 empty.Visible = false;
-                var panel = MakeRow(update.Layer.ToString(), name, status, Color.White, DeviceDpi / 96f);
+                var panel = MakeRow(update.Layer, name, status, DeviceDpi / 96f);
                 row = new HistoryRow(panel);
                 layers.Add(update.Layer, row);
                 int index = rows.RowCount++;
-                rows.RowStyles.Add(new RowStyle(SizeType.Absolute, 32 * DeviceDpi / 96f));
+                rows.RowStyles.Add(new RowStyle(SizeType.Absolute, 36 * DeviceDpi / 96f));
                 rows.Controls.Add(panel, 0, index);
                 viewport.ScrollControlIntoView(panel);
-                AlignHeader();
+                if (last != null)
+                {
+                    last.HasNext = true;
+                    last.Invalidate();
+                }
+                last = row.Node;
             }
 
             if (update.Stage == PeelStage.AwaitingPassword)
                 row.Prompts++;
+            row.Node.Stage = update.Stage;
+            row.Node.Invalidate();
             row.Archive.Text = name;
             tips.SetToolTip(row.Archive, update.Archive);
             row.Status.Text = row.Prompts == 0 ? status : status + " · 密码提示 " + row.Prompts + " 次";
@@ -85,30 +82,55 @@ namespace ZipPeel
             tips.SetToolTip(row.Status, update.Detail ?? row.Status.Text);
         }
 
-        private void AlignHeader()
+        private sealed class Marker : Control
         {
-            int width = viewport.VerticalScroll.Visible ? SystemInformation.VerticalScrollBarWidth : 0;
-            if (header.Padding.Right != width)
-                header.Padding = new Padding(0, 0, width, 0);
+            internal bool HasPrevious;
+            internal bool HasNext;
+            internal PeelStage Stage;
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                var g = e.Graphics;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                float scale = DeviceDpi / 96f;
+                float x = Width / 2f;
+                float y = Height / 2f;
+                using (var pen = new Pen(Palette.Line, 1.5f * scale))
+                {
+                    if (HasPrevious)
+                        g.DrawLine(pen, x, 0, x, y);
+                    if (HasNext)
+                        g.DrawLine(pen, x, y, x, Height);
+                }
+                Color color = PeelJobView.ColorFor(Stage);
+                float radius = 10 * scale;
+                g.FillEllipse(Brushes.White, x - radius, y - radius, 2 * radius, 2 * radius);
+                using (var brush = new SolidBrush(Color.FromArgb(26, color)))
+                    g.FillEllipse(brush, x - radius, y - radius, 2 * radius, 2 * radius);
+                TaskGlyph.Status(g, Stage, color, x, y, scale);
+            }
         }
 
-        private static TableLayoutPanel MakeRow(string layer, string archive, string status, Color color, float scale = 1)
+        private static TableLayoutPanel MakeRow(int layer, string archive, string status, float scale)
         {
             var row = new TableLayoutPanel
             {
-                ColumnCount = 3, RowCount = 2, Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = color
+                ColumnCount = 4, RowCount = 1, Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Color.White
             };
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 53 * scale));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 28 * scale));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88 * scale));
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 167 * scale));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            row.RowStyles.Add(new RowStyle(SizeType.Absolute, scale));
-            row.Controls.Add(Cell(layer), 0, 0);
-            row.Controls.Add(Cell(archive), 1, 0);
-            row.Controls.Add(Cell(status), 2, 0);
-            var separator = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Palette.Line };
-            row.Controls.Add(separator, 0, 1);
-            row.SetColumnSpan(separator, 3);
+            row.Controls.Add(new Marker { HasPrevious = layer > 1, Margin = Padding.Empty, Dock = DockStyle.Fill }, 0, 0);
+            var number = Cell("第 " + layer + " 层");
+            number.ForeColor = Palette.Muted;
+            row.Controls.Add(number, 1, 0);
+            row.Controls.Add(Cell(archive), 2, 0);
+            var state = Cell(status);
+            state.AutoSize = true;
+            state.TextAlign = ContentAlignment.MiddleRight;
+            row.Controls.Add(state, 3, 0);
             return row;
         }
 
@@ -130,14 +152,16 @@ namespace ZipPeel
 
         private sealed class HistoryRow
         {
+            internal readonly Marker Node;
             internal readonly Label Archive;
             internal readonly Label Status;
             internal int Prompts;
 
             internal HistoryRow(TableLayoutPanel row)
             {
-                Archive = (Label)row.GetControlFromPosition(1, 0);
-                Status = (Label)row.GetControlFromPosition(2, 0);
+                Node = (Marker)row.GetControlFromPosition(0, 0);
+                Archive = (Label)row.GetControlFromPosition(2, 0);
+                Status = (Label)row.GetControlFromPosition(3, 0);
             }
         }
     }

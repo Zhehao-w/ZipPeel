@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ZipPeel
@@ -38,50 +39,61 @@ namespace ZipPeel
             return true;
         }
 
-        internal ExtractionResult Extract(string archive, string destination, string password, Action<ulong> reportWritten)
+        internal ExtractionResult Extract(string archive, string destination, string password, Action<ulong> reportWritten,
+            CancellationToken cancellation)
         {
-            return Run(archive, password, Arguments(archive, destination, password), reportWritten);
+            return Run(archive, password, Arguments(archive, destination, password), reportWritten, cancellation);
         }
 
-        internal long? GetSevenZipUncompressedSize(string archive, string password, bool split)
+        internal ArchiveListing ReadSevenZipListing(string archive, string password, bool split, CancellationToken cancellation)
         {
             if (Tool == ExtractionTool.SevenZip)
-                return ArchiveSizeListing.ReadSevenZip(executable, archive, password);
-            return split ? null : ArchiveSizeListing.ReadWindowsTar(archive);
+                return ArchiveSizeListing.ReadSevenZip(executable, archive, password, cancellation);
+            return split ? default(ArchiveListing) : ArchiveSizeListing.ReadWindowsTar(archive, cancellation);
         }
 
-        internal bool ConfirmsPasswordRequired(string archive)
+        internal bool CheckSplitEncryption(string archive, CancellationToken cancellation)
         {
-            IEnumerable<string> arguments;
-            switch (Tool)
+            if (Tool != ExtractionTool.Bandizip)
+                return false;
+
+            // With no readable listing, look for a password prompt. Bound the cost
+            // for unencrypted volumes and never fail a completed extraction on probe errors.
+            using (var probe = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
             {
-                case ExtractionTool.Bandizip:
-                    var bandizip = new List<string> { "t", "-y", "-p:" };
-                    if (!legacyBandizip)
-                        bandizip.Add("-consolemode:utf8");
-                    bandizip.AddRange(new[] { "-", archive });
-                    arguments = bandizip;
-                    break;
-                case ExtractionTool.SevenZip:
-                    arguments = new[] { "t", "-sccUTF-8", "--", archive };
-                    break;
-                case ExtractionTool.WinRar:
-                    arguments = new[] { "t", "-cfg-", "-p-", "-scfc", "--", archive };
-                    break;
-                default:
+                probe.CancelAfter(1500);
+                try { return ConfirmsPasswordRequired(archive, probe.Token); }
+                catch (OperationCanceledException)
+                {
+                    cancellation.ThrowIfCancellationRequested();
                     return false;
+                }
+                catch (System.ComponentModel.Win32Exception) { return false; }
+                catch (IOException) { return false; }
             }
-            return Run(archive, null, arguments, bytes => { }).WrongPassword;
         }
 
-        private ExtractionResult Run(string archive, string password, IEnumerable<string> arguments, Action<ulong> reportWritten)
+        internal bool ConfirmsPasswordRequired(string archive, CancellationToken cancellation)
         {
+            if (Tool != ExtractionTool.Bandizip)
+                return false;
+            var arguments = new List<string> { "t", "-y", "-p:" };
+            if (!legacyBandizip)
+                arguments.Add("-consolemode:utf8");
+            arguments.AddRange(new[] { "-", archive });
+            return Run(archive, null, arguments, null, cancellation).WrongPassword;
+        }
+
+        private ExtractionResult Run(string archive, string password, IEnumerable<string> arguments, Action<ulong> reportWritten,
+            CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
             string commandLine = string.Join(" ", arguments.Select(QuoteArgument));
             string workingDirectory = Path.GetDirectoryName(executable);
             var result = new ExtractionResult(Tool, Path.GetFileName(executable), archive, password);
             if (legacyBandizip)
             {
-                result.ExitCode = LegacyConsole.Run(executable, commandLine, workingDirectory, result.ReadLine, reportWritten);
+                result.ExitCode = LegacyConsole.Run(executable, commandLine, workingDirectory, result.ReadLine, reportWritten, cancellation);
                 return result;
             }
 
@@ -105,8 +117,9 @@ namespace ZipPeel
                 process.StandardInput.Close();
                 var stdout = Task.Run(() => ReadOutput(process.StandardOutput, result));
                 var stderr = Task.Run(() => ReadOutput(process.StandardError, result));
-                ExtractionProgress.WaitForExit(process.Handle, reportWritten);
+                ExtractionProgress.WaitForExit(process.Handle, reportWritten, cancellation);
                 Task.WaitAll(stdout, stderr);
+                cancellation.ThrowIfCancellationRequested();
                 result.ExitCode = process.ExitCode;
             }
             return result;
@@ -180,7 +193,12 @@ namespace ZipPeel
         private static readonly Regex BandizipPasswordError = new Regex(@"^ERROR:\s*" + BandizipPasswordReason + "$", RegexOptions.IgnoreCase);
         private static readonly Regex BandizipPasswordOrDamage = new Regex(
             @"^Error\s*-\s*.+\(The password is invalid or the file is broken\.?\s*\)$", RegexOptions.IgnoreCase);
+        private static readonly Regex BandizipUncodedMemberError = new Regex(@"^Error\s*-\s*.+\s+\([^\r\n]+\)$", RegexOptions.IgnoreCase);
         private static readonly Regex BandizipOpenError = new Regex(@"^(?:Enter password:\s*)?ERROR:\s*Can't open archive\s*\(0xa0000003\)\.?$", RegexOptions.IgnoreCase);
+        private static readonly Regex SevenZipPasswordOrDamage = new Regex(
+            @"^(?:ERROR:\s*)?(?:(?:CRC Failed|Data Error) in encrypted file\. Wrong password\?(?:\s*:\s*.+)?|" +
+            @"(?:Headers Error in encrypted archive|(?:.+\s+:\s+)?Can\s*not open encrypted archive)\. Wrong password\?)$",
+            RegexOptions.IgnoreCase);
         private readonly List<string> errors = new List<string>();
         private readonly Queue<string> tail = new Queue<string>();
         private readonly ExtractionTool tool;
@@ -191,11 +209,18 @@ namespace ZipPeel
         private bool otherError;
         private bool bandizipOpenError;
         private bool bandizipPasswordOrDamage;
+        private bool bandizipUncodedMemberError;
+        private bool sevenZipPasswordOrDamage;
 
         internal int ExitCode { get; set; }
-        internal bool Success { get { return ExitCode == 0 && !passwordError && !otherError && !bandizipOpenError && !bandizipPasswordOrDamage; } }
-        internal bool WrongPassword { get { return !Success && ((passwordError && !otherError) || (tool == ExtractionTool.WinRar && ExitCode == 11)); } }
-        internal bool AmbiguousOpenFailure { get { return ExitCode == 1 && bandizipOpenError && !otherError; } }
+        private bool HardFailure { get { return otherError || bandizipUncodedMemberError; } }
+        // Legacy Bandizip can print bare filenames indistinguishable from diagnostics.
+        internal bool Success { get { return ExitCode == 0 && (tool == ExtractionTool.Bandizip ||
+            (!passwordError && !HardFailure && !sevenZipPasswordOrDamage)); } }
+        internal bool WrongPassword { get { return !Success && ((passwordError && !HardFailure) || (tool == ExtractionTool.WinRar && ExitCode == 11)); } }
+        internal bool AmbiguousOpenFailure { get { return ExitCode == 1 && bandizipOpenError && !HardFailure; } }
+        internal bool BandizipEncryptedMemberFailure { get { return ExitCode != 0 && bandizipPasswordOrDamage && !HardFailure; } }
+        internal bool EncryptedArchiveFailure { get { return ExitCode != 0 && sevenZipPasswordOrDamage && !HardFailure; } }
 
         internal ExtractionResult(ExtractionTool tool, string executable, string archive, string password)
         {
@@ -214,21 +239,26 @@ namespace ZipPeel
             bool prompt = tool == ExtractionTool.Bandizip && line.Equals("Enter password:", StringComparison.OrdinalIgnoreCase);
             bool openError = tool == ExtractionTool.Bandizip && BandizipOpenError.IsMatch(line);
             bool passwordOrDamage = tool == ExtractionTool.Bandizip && BandizipPasswordOrDamage.IsMatch(line);
+            bool encryptedArchiveFailure = tool == ExtractionTool.SevenZip && SevenZipPasswordOrDamage.IsMatch(line);
             bool definitePassword;
             bool definiteOther;
             Classify(line, prompt, out definitePassword, out definiteOther);
+            bool uncodedMemberError = tool == ExtractionTool.Bandizip && !definitePassword && !definiteOther &&
+                !passwordOrDamage && BandizipUncodedMemberError.IsMatch(line);
             lock (errors)
             {
                 passwordError |= definitePassword;
                 bandizipOpenError |= openError;
-                // Older bc.exe may print this diagnostic before asking for another password.
                 bandizipPasswordOrDamage |= passwordOrDamage;
-                otherError |= definiteOther && !openError && !passwordOrDamage;
+                bandizipUncodedMemberError |= uncodedMemberError;
+                sevenZipPasswordOrDamage |= encryptedArchiveFailure;
+                otherError |= definiteOther && !openError && !passwordOrDamage && !encryptedArchiveFailure;
                 if (!string.IsNullOrEmpty(password))
                     line = line.Replace("-p:" + password, "-p:***").Replace("-p" + password, "-p***")
                         .Replace("--passphrase " + password, "--passphrase ***");
                 string safe = line.Length > 320 ? line.Substring(0, 320) + "…" : line;
-                if ((definitePassword || definiteOther) && errors.Count < 5 && !errors.Contains(safe))
+                if ((definitePassword || definiteOther || passwordOrDamage || encryptedArchiveFailure || uncodedMemberError) &&
+                    errors.Count < 5 && !errors.Contains(safe))
                     errors.Add(safe);
                 if (tail.Count == 4)
                     tail.Dequeue();
@@ -250,13 +280,15 @@ namespace ZipPeel
                     string code = member.Groups["code"].Value.ToLowerInvariant();
                     wrong = prompt || BandizipPasswordError.IsMatch(line) || member.Groups["password"].Success ||
                         code == "a0000020" || code == "a0000021";
-                    error = member.Success || line.StartsWith("ERROR:", ignoreCase) || line.StartsWith("Error - ", ignoreCase);
+                    error = member.Success || line.StartsWith("ERROR:", ignoreCase);
                     break;
 
                 case ExtractionTool.SevenZip:
                     wrong = line.StartsWith("Enter password (will not be echoed):", ignoreCase) ||
+                        line.Equals("Enter password:", ignoreCase) || line.Equals("ERROR: Wrong password", ignoreCase) ||
                         line.StartsWith("ERROR: Wrong password :", ignoreCase) || line.StartsWith("ERROR: Wrong password:", ignoreCase);
-                    error = line.StartsWith("ERROR:", ignoreCase) && !line.Substring(6).Trim().Equals(archive, ignoreCase);
+                    string detail = line.StartsWith("ERROR:", ignoreCase) ? line.Substring(6).Trim() : string.Empty;
+                    error = detail.Length > 0 && !detail.Equals(archive, ignoreCase);
                     break;
 
                 case ExtractionTool.WinRar:

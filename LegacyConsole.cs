@@ -4,6 +4,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
@@ -17,8 +18,10 @@ namespace ZipPeel
         private static readonly IntPtr PseudoConsoleAttribute = new IntPtr(0x00020016);
         private static readonly Regex TerminalSequence = new Regex(@"\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))");
 
-        internal static int Run(string executable, string arguments, string workdir, Func<string, bool> onLine, Action<ulong> reportWritten)
+        internal static int Run(string executable, string arguments, string workdir, Func<string, bool> onLine, Action<ulong> reportWritten,
+            CancellationToken cancellation = default(CancellationToken))
         {
+            cancellation.ThrowIfCancellationRequested();
             SafeFileHandle inputRead, inputWrite;
             Check(CreatePipe(out inputRead, out inputWrite, IntPtr.Zero, 0));
             using (inputRead)
@@ -42,7 +45,8 @@ namespace ZipPeel
                         process = Start(executable, arguments, workdir, console);
                         IntPtr processHandle = process.Process;
                         read = Task.Run(() => Read(outputRead, processHandle, onLine));
-                        ExtractionProgress.WaitForExit(processHandle, reportWritten);
+                        ExtractionProgress.WaitForExit(processHandle, reportWritten, cancellation);
+                        cancellation.ThrowIfCancellationRequested();
                         uint exitCode;
                         Check(GetExitCodeProcess(processHandle, out exitCode));
                         return unchecked((int)exitCode);

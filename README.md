@@ -6,13 +6,17 @@ A portable Windows utility that opens nested ZIP, RAR, and 7z archives one layer
 
 ## Quick start
 
-1. Run `ZipPeel.exe` on Windows 11 x64. If the archive has a password, enter it in **初始密码**. Passwords show as you type. Turn off **显示密码** to hide them.
+1. Run `ZipPeel.exe` on Windows 11 x64. If the archive has a password, enter it in **初始密码**. Passwords show as you type. Click the eye icon to hide them.
 2. Leave **解压工具** on **自动选择** to prefer Bandizip, or pick one of the tools ZipPeel detects. A manual selection applies to every layer in the run.
-3. Drop a file onto the dashed area, or click the area to choose a file. ZipPeel opens the final folder when it finishes.
+3. Drop one or more files onto the dashed area, or click it to select them. ZipPeel processes them one at a time in the displayed order. Selecting several parts of one split archive adds a single item.
 
-If the selected tool reports a missing or wrong password, ZipPeel retries that layer until it succeeds or you cancel. When Bandizip reports that it cannot open an archive, ZipPeel offers a password retry if it can confirm that the layer requires a password. The progress bar and layer history show where it stopped or finished.
+If the selected tool reports a missing or wrong password, ZipPeel retries that layer until it succeeds or you cancel. If a tool reports an encrypted archive it cannot open or decode, ZipPeel offers a retry and explains that a wrong password or damage may be responsible. Skipping a password prompt or encountering an extraction error leaves the remaining items in the batch running.
 
-The initial password stays in the field between jobs. If the field is empty, ZipPeel first tries the last password that unlocked an archive in the current session. It keeps that password in memory until you close the app.
+ZipPeel keeps confirmed passwords in memory for the current session. The first archive in a batch starts with the initial password when set. Later archives start with the most recently confirmed password. ZipPeel tries the other confirmed passwords and the initial password before opening a password prompt. Passwords entered at a prompt leave the initial password field unchanged.
+
+Select an item in the batch list to see its progress, layer history, and result path. Use **打开** to open a result folder or **复制** to copy its path. After a batch, successful items with source files are checked by default. Use **删除源文件** in the result area to move the checked source archives and their volumes to the Recycle Bin after confirmation.
+
+Click **停止** to interrupt extraction. ZipPeel removes the incomplete output of the current layer and keeps the current archive and all completed output. In a batch, remaining items are marked as unprocessed. A batch password prompt also offers **停止全部**.
 
 ZipPeel attempts to extract any file you drop or pick, including ZIP-based files such as `.docx` and `.jar`. It corrects a recognized ZIP, RAR, or 7z extension in place. For unrecognized formats, it passes the original filename to the extraction tool and displays any error the tool reports.
 
@@ -44,7 +48,7 @@ ZipPeel recognizes a 7z first volume with a trailing suffix such as `archive.7z.
 ## Files and folders
 
 - **When it continues.** A layer must contain a single archive or one complete split set. Ordinary directories may surround it. With a split set, accompanying `.txt` and `.png` files stay in that layer while ZipPeel continues. An extra file alongside a single archive ends automatic peeling, as does a ZIP-based document or app.
-- **What it keeps.** ZipPeel preserves the original archive or split set by default. After a successful run, select **删除源文件** to move the original to the Recycle Bin. The extracted files stay in place. ZipPeel permanently deletes generated intermediate archives as soon as their extraction succeeds. If extraction fails, it keeps the current archive and cleans up the failed attempt’s output.
+- **What it keeps.** ZipPeel preserves the original archive or split set by default. For one successful archive, use **删除源文件** to move the original to the Recycle Bin after confirmation. The extracted files stay in place. ZipPeel permanently deletes generated intermediate archives as soon as their extraction succeeds. If extraction fails, it keeps the current archive and cleans up the failed attempt’s output.
 - **Where it writes.** Each layer extracts into a folder beside its archive. If that name is already in use, the folder gets a suffix such as ` (2)`. ZipPeel may rename a single archive in place to correct its extension. Split-volume filenames are preserved.
 
 ## Build from source

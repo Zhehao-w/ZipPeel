@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text;
+using System.Threading;
 
 namespace ZipPeel
 {
@@ -37,21 +38,30 @@ namespace ZipPeel
             }
         }
 
-        internal static long? GetZipUncompressedSize(Stream file, bool forWindowsZip)
+        internal static long? GetZipUncompressedSize(Stream file, bool forWindowsZip, CancellationToken cancellation)
         {
             if (forWindowsZip)
-                return GetWindowsZipUncompressedSize(file);
+                return GetWindowsZipUncompressedSize(file, cancellation);
             try
             {
                 using (var zip = new ZipArchive(file, ZipArchiveMode.Read, true))
-                    return zip.Entries.Where(entry => entry.Name.Length > 0).Sum(entry => entry.Length);
+                {
+                    long size = 0;
+                    foreach (var entry in zip.Entries)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        if (entry.Name.Length > 0)
+                            size = checked(size + entry.Length);
+                    }
+                    return size;
+                }
             }
             catch (InvalidDataException) { return null; }
             catch (IOException) { return null; }
             catch (OverflowException) { return null; }
         }
 
-        private static long GetWindowsZipUncompressedSize(Stream file)
+        private static long GetWindowsZipUncompressedSize(Stream file, CancellationToken cancellation)
         {
             // Windows tar's keep-existing mode can skip duplicate members and still exit successfully.
             using (var zip = new ZipArchive(file, ZipArchiveMode.Read, true))
@@ -60,6 +70,7 @@ namespace ZipPeel
                 long size = 0;
                 foreach (var entry in zip.Entries)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     string name = entry.FullName.Replace('\\', '/');
                     if (name.EndsWith("/", StringComparison.Ordinal))
                         continue;

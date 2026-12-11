@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 
 namespace ZipPeel
 {
@@ -41,7 +42,7 @@ namespace ZipPeel
         }
 
         // Consult central-directory flags without reading or decompressing the entries.
-        internal static bool? ZipRequiresPassword(Stream file)
+        internal static bool? ZipRequiresPassword(Stream file, CancellationToken cancellation)
         {
             using (var reader = new BinaryReader(file, Encoding.UTF8, true))
             {
@@ -86,6 +87,7 @@ namespace ZipPeel
                 long directoryEnd = file.Position + (long)size;
                 for (ulong i = 0; i < records; i++)
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     if (directoryEnd - file.Position < header.Length || reader.Read(header, 0, header.Length) != header.Length ||
                         BitConverter.ToUInt32(header, 0) != 0x02014B50)
                         return null;
@@ -166,29 +168,32 @@ namespace ZipPeel
             }
         }
 
-        internal static long? GetRarUncompressedSize(ArchiveInput input, Stream firstVolume)
+        internal static ArchiveListing ReadRarListing(ArchiveInput input, Stream firstVolume, CancellationToken cancellation)
         {
+            bool encrypted = false;
             try
             {
-                long? total = ReadRarUncompressedSize(firstVolume);
-                if (!total.HasValue || !input.IsSplit)
-                    return total;
-
-                foreach (string path in input.Volumes)
+                long? total = ReadRarUncompressedSize(firstVolume, ref encrypted, cancellation);
+                if (total.HasValue && input.IsSplit)
                 {
-                    if (string.Equals(path, input.Entry, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    using (var volume = File.OpenRead(path))
-                        total = checked(total + ReadRarUncompressedSize(volume));
-                    if (!total.HasValue)
-                        return null;
+                    foreach (string path in input.Volumes)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        if (string.Equals(path, input.Entry, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        using (var volume = File.OpenRead(path))
+                            total = checked(total + ReadRarUncompressedSize(volume, ref encrypted, cancellation));
+                        if (!total.HasValue)
+                            break;
+                    }
                 }
-                return total;
+                return new ArchiveListing { Size = total, Encrypted = encrypted };
             }
-            catch (IOException) { return null; }
-            catch (InvalidDataException) { return null; }
-            catch (OverflowException) { return null; }
-            catch (UnauthorizedAccessException) { return null; }
+            catch (IOException) { }
+            catch (InvalidDataException) { }
+            catch (OverflowException) { }
+            catch (UnauthorizedAccessException) { }
+            return new ArchiveListing { Encrypted = encrypted };
         }
 
         private static int ReadRarVersion(BinaryReader reader)
@@ -199,29 +204,30 @@ namespace ZipPeel
             return version == 0 || (version == 1 && reader.ReadByte() == 0) ? version : -1;
         }
 
-        private static long? ReadRarUncompressedSize(Stream file)
+        private static long? ReadRarUncompressedSize(Stream file, ref bool encrypted, CancellationToken cancellation)
         {
             file.Position = 0;
             using (var reader = new BinaryReader(file, Encoding.UTF8, true))
             {
                 switch (ReadRarVersion(reader))
                 {
-                    case 0: return ReadRar4Sizes(reader);
-                    case 1: return ReadRar5Sizes(reader);
+                    case 0: return ReadRar4Sizes(reader, ref encrypted, cancellation);
+                    case 1: return ReadRar5Sizes(reader, ref encrypted, cancellation);
                     default: return null;
                 }
             }
         }
 
-        private static long? ReadRar4Sizes(BinaryReader reader)
+        private static long? ReadRar4Sizes(BinaryReader reader, ref bool encrypted, CancellationToken cancellation)
         {
             const byte Main = 0x73, File = 0x74, Service = 0x7A, End = 0x7B;
-            const int EncryptedHeaders = 0x80, Large = 0x100, HasData = 0x8000, SplitAfter = 0x02, Directory = 0xE0;
+            const int EncryptedHeaders = 0x80, EncryptedFile = 0x04, Large = 0x100, HasData = 0x8000, SplitAfter = 0x02, Directory = 0xE0;
             Stream stream = reader.BaseStream;
             long total = 0;
             bool hasMain = false;
             while (stream.Position < stream.Length)
             {
+                cancellation.ThrowIfCancellationRequested();
                 long start = stream.Position;
                 reader.ReadUInt16(); // Header CRC.
                 byte type = reader.ReadByte();
@@ -229,8 +235,16 @@ namespace ZipPeel
                 ushort size = reader.ReadUInt16();
                 if (size < 7 || size > stream.Length - start)
                     return null;
-                if (!hasMain && (type != Main || size < 13 || (flags & EncryptedHeaders) != 0))
-                    return null;
+                if (!hasMain)
+                {
+                    if (type != Main || size < 13)
+                        return null;
+                    if ((flags & EncryptedHeaders) != 0)
+                    {
+                        encrypted = true;
+                        return null;
+                    }
+                }
                 hasMain = true;
                 if (type == End)
                     return total;
@@ -241,6 +255,8 @@ namespace ZipPeel
                     bool large = (flags & Large) != 0;
                     if (size < (large ? 40 : 32))
                         return null;
+                    if (type == File && (flags & EncryptedFile) != 0)
+                        encrypted = true;
                     packedSize = reader.ReadUInt32();
                     ulong unpackedSize = reader.ReadUInt32();
                     if (large)
@@ -272,23 +288,29 @@ namespace ZipPeel
             return hasMain ? (long?)total : null;
         }
 
-        private static long? ReadRar5Sizes(BinaryReader reader)
+        private static long? ReadRar5Sizes(BinaryReader reader, ref bool encrypted, CancellationToken cancellation)
         {
-            const ulong Main = 1, File = 2, End = 5;
+            const ulong Main = 1, File = 2, Encryption = 4, End = 5;
             const ulong HasExtra = 1, HasData = 2, SplitAfter = 0x10, Directory = 1, UnknownSize = 8;
             Stream stream = reader.BaseStream;
             long total = 0;
             bool hasMain = false;
             while (stream.Position < stream.Length)
             {
+                cancellation.ThrowIfCancellationRequested();
                 reader.ReadUInt32(); // Header CRC.
                 ulong size = ReadVInt(reader);
                 if (size < 2 || size > (ulong)(stream.Length - stream.Position))
                     return null;
                 long data = stream.Position + (long)size;
                 ulong type = ReadVInt(reader);
+                if (!hasMain && type == Encryption)
+                {
+                    encrypted = true;
+                    return null;
+                }
                 if (!hasMain && type != Main)
-                    return null; // Encrypted headers cannot be read directly.
+                    return null;
                 hasMain = true;
                 ulong flags = ReadVInt(reader);
                 ulong extra = (flags & HasExtra) != 0 ? ReadVInt(reader) : 0;
@@ -307,11 +329,34 @@ namespace ZipPeel
                 if (stream.Position > data || extra > (ulong)(data - stream.Position) ||
                     packedSize > (ulong)(stream.Length - data))
                     return null;
+                if (!encrypted && type == File && extra > 0)
+                    encrypted = HasRar5EncryptionExtra(reader, data - (long)extra, data);
                 if (type == End)
                     return total;
                 stream.Position = data + (long)packedSize;
             }
             return null;
+        }
+
+        private static bool HasRar5EncryptionExtra(BinaryReader reader, long start, long end)
+        {
+            const ulong FileEncryptionRecord = 1;
+            Stream stream = reader.BaseStream;
+            stream.Position = start;
+            while (stream.Position < end)
+            {
+                ulong size = ReadVInt(reader);
+                if (stream.Position > end || size == 0 || size > (ulong)(end - stream.Position))
+                    return false;
+                long next = stream.Position + (long)size;
+                ulong type = ReadVInt(reader);
+                if (stream.Position > next)
+                    return false;
+                if (type == FileEncryptionRecord)
+                    return true;
+                stream.Position = next;
+            }
+            return false;
         }
 
         private static ulong ReadVInt(BinaryReader reader)
